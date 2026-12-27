@@ -1,9 +1,4 @@
-import os
-import sys
-
 import pytest
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from modbus_decode import decode_registers
 
@@ -32,4 +27,3 @@ def test_decode_float32_one():
 def test_decode_invalid_count_raises():
     with pytest.raises(ValueError):
         decode_registers([0x0001], "uint32")
-

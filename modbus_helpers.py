@@ -27,3 +27,17 @@ def write_text_file(path: Union[str, Path], text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def auto_save(text: str) -> Path:
+    base = default_results_path()
+    path = base
+    suffix = 1
+    while True:
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(text)
+            return path
+        except FileExistsError:
+            suffix += 1
+            path = base.with_name(f"{base.stem}_{suffix}{base.suffix}")

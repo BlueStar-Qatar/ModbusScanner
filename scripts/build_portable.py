@@ -1,20 +1,19 @@
 from __future__ import annotations
 
 import argparse
-import base64
+import os
 import re
-import shutil
 import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
-from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 GENERATED_DIR = ROOT / "packaging" / "_generated"
-HOOKS_DIR = ROOT / "packaging" / "hooks"
+LICENSE_FILES = (ROOT / "LICENSE", ROOT / "THIRD_PARTY_NOTICES.txt")
+PORTABLE_GUIDE = ROOT / "packaging" / "README.txt"
 
 
 def _run(cmd: list[str]) -> None:
@@ -87,52 +86,17 @@ VSVersionInfo(
     path.write_text(content, encoding="utf-8")
 
 
-def _write_icon(path: Path) -> bool:
-    try:
-        from PIL import Image
-    except Exception:
-        return False
-
-    try:
-        from modbus_ui import get_logo_base64
-    except Exception:
-        return False
-
-    try:
-        png_bytes = base64.b64decode(get_logo_base64())
-        logo = Image.open(BytesIO(png_bytes)).convert("RGBA")
-        canvas_size = 256
-        canvas = Image.new("RGBA", (canvas_size, canvas_size), (232, 241, 255, 255))
-
-        max_w = int(canvas_size * 0.78)
-        max_h = int(canvas_size * 0.78)
-        scale = min(max_w / logo.width, max_h / logo.height, 1.0)
-        resized = logo.resize((int(logo.width * scale), int(logo.height * scale)), Image.LANCZOS)
-        x = (canvas_size - resized.width) // 2
-        y = (canvas_size - resized.height) // 2
-        canvas.paste(resized, (x, y), resized)
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-        canvas.save(
-            path,
-            format="ICO",
-            sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-        )
-        return True
-    except Exception:
-        return False
-
-
 def _zip_portable(exe_path: Path, output_path: Path) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output_path, "w", compression=ZIP_DEFLATED) as archive:
-        archive.write(exe_path, arcname=exe_path.name)
+        for path in (exe_path, *LICENSE_FILES, PORTABLE_GUIDE):
+            archive.write(path, arcname=path.name)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build a one-file portable executable with PyInstaller.")
     parser.add_argument("--name", default="ModbusScanner", help="Executable base name (default: ModbusScanner).")
-    parser.add_argument("--no-clean", action="store_true", help="Do not delete build/dist before building.")
+    parser.add_argument("--no-clean", action="store_true", help="Reuse the build cache.")
     parser.add_argument("--no-zip", action="store_true", help="Do not produce a portable .zip output.")
     args = parser.parse_args(argv)
 
@@ -144,39 +108,62 @@ def main(argv: list[str] | None = None) -> int:
 
     version = _safe_version()
     exe_name = args.name
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", exe_name):
+        parser.error("The executable name must contain only letters, numbers, underscores or dashes.")
+
+    documents = LICENSE_FILES if args.no_zip else (*LICENSE_FILES, PORTABLE_GUIDE)
+    for path in documents:
+        if not path.is_file() or not path.read_text(encoding="utf-8").strip():
+            parser.error(f"Missing or empty release document: {path.name}")
 
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
-    icon_path = GENERATED_DIR / "app.ico"
+    icon_path = ROOT / "packaging" / "app.ico"
     version_path = GENERATED_DIR / "version_info.txt"
 
-    icon_ok = _write_icon(icon_path)
+    if not icon_path.is_file():
+        print(f"Missing application icon {icon_path}", file=sys.stderr)
+        return 2
     if sys.platform.startswith("win"):
         _write_windows_version_file(version_path, version, exe_name)
 
-    if not args.no_clean:
-        shutil.rmtree(ROOT / "build", ignore_errors=True)
-        shutil.rmtree(ROOT / "dist", ignore_errors=True)
-
+    build_dir = ROOT / "build" / "portable" / version
+    dist_dir = ROOT / "dist" / version
+    build_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--clean",
+        "--workpath", str(build_dir),
+        "--specpath", str(build_dir),
+        "--distpath", str(dist_dir),
         "--onefile",
         "--windowed",
         "--name",
         exe_name,
-        "--additional-hooks-dir",
-        str(HOOKS_DIR),
+        "--exclude-module", "PIL",
+        "--exclude-module", "ttkbootstrap",
     ]
 
-    if icon_ok:
-        cmd.extend(["--icon", str(icon_path)])
+    if not args.no_clean:
+        cmd.append("--clean")
+    # Keep both licenses available from About when the EXE is copied on its own.
+    for path in LICENSE_FILES:
+        cmd.extend(["--add-data", f"{path}{os.pathsep}."])
+    # PyInstaller 5 assumes versioned Tcl library directories. A project-local
+    # runtime can instead use the plain tcl/ and tk/ bundle directory names.
+    for label in ("tcl", "tk"):
+        directory = os.getenv(label.upper() + "_LIBRARY")
+        if directory and Path(directory).is_dir():
+            cmd.extend(["--add-data", f"{directory}{os.pathsep}{label}"])
+    runtime = ROOT / "build" / "verification" / "tk_runtime" / "tcl8"
+    if runtime.is_dir():
+        cmd.extend(["--add-data", f"{runtime}{os.pathsep}tcl8"])
+    cmd.extend(["--icon", str(icon_path)])
     if sys.platform.startswith("win"):
         cmd.extend(["--version-file", str(version_path)])
 
-    cmd.append("modbus_scanner_app.py")
+    cmd.append(str(ROOT / "modbus_scanner_app.py"))
 
     try:
         _run(cmd)
@@ -184,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         return exc.returncode
 
     exe_suffix = ".exe" if sys.platform.startswith("win") else ""
-    exe_path = ROOT / "dist" / f"{exe_name}{exe_suffix}"
+    exe_path = dist_dir / f"{exe_name}{exe_suffix}"
 
     if not exe_path.exists():
         print(f"Build finished but `{exe_path}` was not found.", file=sys.stderr)

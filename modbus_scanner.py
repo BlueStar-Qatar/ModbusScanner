@@ -1,288 +1,189 @@
+"""Read-only Modbus workers. All Tk interactions happen on the UI thread."""
 from __future__ import annotations
 
+from datetime import datetime
 from time import monotonic
 from typing import Any, Callable, Dict
 
-from pymodbus.client.sync import ModbusSerialClient as ModbusClient
-from pymodbus.exceptions import ModbusException, ModbusIOException
+from modbus_client import LinkFailure, TcpClient, connect, create_client
+from modbus_config import target_label
+from pymodbus.exceptions import ConnectionException, ModbusIOException
+
+from modbus_validation import FUNCTIONS, validate_read, validate_scan
 
 Event = Dict[str, Any]
 Emit = Callable[[Event], None]
 
 
-def _probe(client: ModbusClient, config: Dict[str, Any], unit_id: int):
-    method = config.get("probe_method", "holding_registers")
-    register = int(config.get("probe_register", 0))
-    count = int(config.get("probe_count", 1))
+def _check_io(error):
+    # PyModbus 2.5 wraps serial errors and timeouts in the same string-only class.
+    text = str(error)
+    reason = text.lower()
+    incomplete = "incomplete message" in reason or ("invalid message" in reason and "0 received" not in reason)
+    if "unable to decode" in reason or incomplete:
+        raise ValueError(f"Invalid or incomplete reply. Check framing and connection settings. {text}")
+    if "no response" in reason or "timed out" in reason or "timeout" in reason:
+        return "no_response", text
+    raise LinkFailure(f"Transport error. Check the connection. {text}")
 
-    if method == "input_registers":
-        return client.read_input_registers(register, count, unit=unit_id)
 
-    return client.read_holding_registers(register, count, unit=unit_id)
+def validate_response(reply, unit, kind, count):
+    if reply is None:
+        return "no_response", f"No response from unit {unit}"
+    if isinstance(reply, ModbusIOException):
+        return _check_io(reply)
+
+    expected = FUNCTIONS[kind]
+    actual = getattr(reply, "function_code", None)
+    if getattr(reply, "unit_id", None) != unit:
+        raise ValueError(f"Unexpected unit in reply to unit {unit}")
+    if actual == expected | 0x80 and getattr(reply, "exception_code", None) is not None:
+        return "exception", str(reply)
+    if actual != expected:
+        raise ValueError(f"Expected function 0x{expected:02X}, received {actual!r}")
+
+    if expected <= 2:
+        bits = getattr(reply, "bits", None) or []
+        byte_count = (count + 7) // 8
+        if len(bits) not in (count, byte_count * 8) or getattr(reply, "byte_count", byte_count) != byte_count:
+            raise ValueError(f"Expected {count} bits, received {len(bits)} including padding")
+        return "responded", bits[:count]
+    registers = getattr(reply, "registers", None) or []
+    if len(registers) != count:
+        raise ValueError(f"Expected {count} registers, received {len(registers)}")
+    return "responded", registers
+
+
+def _request(client, kind, unit, address, count):
+    try:
+        reply = getattr(client, "read_" + kind)(address, count, unit=unit)
+        if isinstance(client, TcpClient) and reply is not None and not isinstance(reply, ModbusIOException):
+            if reply.protocol_id != 0 or reply.transaction_id != client.transaction.tid:
+                raise ValueError("Unexpected Modbus TCP protocol or transaction identifier.")
+        return validate_response(reply, unit, kind, count)
+    except ModbusIOException as exc:
+        return _check_io(exc)
+    except TimeoutError as exc:
+        return "no_response", str(exc) or f"Unit {unit} timed out"
+    except (ConnectionException, OSError) as exc:
+        raise LinkFailure(str(exc)) from exc
+
+
+def _scan(client, config, stop, emit, summary):
+    first, last = config["start_address"], config["end_address"]
+    total = last - first + 1
+    emit({"type": "progress_init", "total": total})
+    for index, unit in enumerate(range(first, last + 1)):
+        if stop.is_set():
+            return
+        emit({"type": "progress", "address": unit, "current": index, "total": total})
+        if stop.is_set():
+            return
+        start = monotonic()
+        fatal = None
+        try:
+            status, details = _request(
+                client, config.get("probe_method", "holding_registers"), unit,
+                config.get("probe_register", 0), config.get("probe_count", 1),
+            )
+        except LinkFailure as exc:
+            fatal = exc
+            status, details = "error", str(exc)
+        except Exception as exc:
+            status, details = "error", f"{type(exc).__name__}: {exc}"
+        if stop.is_set():
+            return
+        key = {"exception": "responded_exception", "error": "errors"}.get(status, status)
+        summary[key] += 1
+        emit({"type": "result", "address": unit, "status": status, "details": details,
+              "response_time_ms": int((monotonic() - start) * 1000)})
+        if fatal:
+            raise fatal
+
+
+def _read(client, config, stop, emit):
+    kind, unit = config["read_type"], config["unit_id"]
+    address, count = config["read_address"], config["read_count"]
+    start = monotonic()
+    status, values = _request(client, kind, unit, address, count)
+    if stop.is_set():
+        return
+    if status != "responded":
+        prefix = "No response. Check unit ID and timeout." if status == "no_response" else "Modbus exception."
+        raise ValueError(f"Unit {unit} • {prefix} {values}")
+    is_bits = FUNCTIONS[kind] <= 2
+    emit({"type": "read_result", "unit_id": unit, "read_type": kind, "address": address, "count": count,
+          "response_time_ms": int((monotonic() - start) * 1000),
+          "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+          "registers": [] if is_bits else values, "bits": values if is_bits else []})
+
+
+def _read_session(client, config, stop, emit):
+    interval = config.get("poll_interval_sec")
+    reconnecting = False
+    while not stop.is_set():
+        try:
+            _read(client, config, stop, emit)
+            reconnecting = False
+        except LinkFailure as exc:
+            if stop.is_set():
+                return
+            if not interval or reconnecting:
+                raise
+            reconnecting = True
+            emit({"type": "read_error", "message": f"{exc} • Reconnecting…"})
+            client.close()
+        except ValueError as exc:
+            if stop.is_set():
+                return
+            if not interval:
+                raise
+            reconnecting = False
+            emit({"type": "read_error", "message": f"{exc} • Retrying…"})
+        if not interval or stop.wait(interval):
+            break
+        if reconnecting:
+            connect(client, config)
+
+
+def _run(config, stop, emit, *, scanning):
+    prefix = "" if scanning else "read_"
+    client = None
+    error = None
+    summary = dict(responded=0, responded_exception=0, no_response=0, errors=0)
+    try:
+        if stop.is_set():
+            return
+        (validate_scan if scanning else validate_read)(config)
+        target = target_label(config)
+        emit({"type": prefix + "log", "message": f"Connecting to {target}…"})
+        client = create_client(config)
+        connect(client, config)
+        emit({"type": prefix + "client_ready", "client": client})
+        if stop.is_set():
+            return
+        if scanning:
+            _scan(client, config, stop, emit, summary)
+        else:
+            _read_session(client, config, stop, emit)
+    except Exception as exc:
+        error = str(exc) or type(exc).__name__
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception as exc:
+                error = f"{error + '. ' if error else ''}Close failed: {exc}"
+        stopped = stop.is_set()
+        outcome = "cancelled" if stopped else "failed" if error else "completed"
+        if outcome == "failed":
+            emit({"type": prefix + "error", "message": error})
+        emit({"type": prefix + "done", "outcome": outcome, "stopped": stopped, "summary": summary})
 
 
 def start_modbus_scan(config: Dict[str, Any], stop_event, emit: Emit) -> None:
-    """
-    Worker-thread Modbus scan. This function must not touch Tkinter widgets.
-
-    Emits events to the caller via `emit({...})`.
-    """
-
-    def safe_emit(event: Event) -> None:
-        try:
-            emit(event)
-        except Exception:
-            # If the UI has closed or the queue is unavailable, stop emitting.
-            return
-
-    port = config.get("port", "")
-    safe_emit({"type": "log", "message": f"Connecting to {port}..."})
-
-    client = ModbusClient(
-        method="rtu",
-        port=config["port"],
-        baudrate=config["baudrate"],
-        parity=config["parity"],
-        stopbits=config["stopbits"],
-        bytesize=config["bytesize"],
-        timeout=config["timeout"],
-    )
-
-    responded = 0
-    responded_exception = 0
-    no_response = 0
-    errors = 0
-    stopped = False
-
-    try:
-        if stop_event.is_set():
-            stopped = True
-            safe_emit({"type": "done", "stopped": True})
-            return
-
-        if not client.connect():
-            safe_emit({"type": "error", "message": f"Failed to connect to {port}"})
-            safe_emit({"type": "done", "stopped": True})
-            return
-
-        safe_emit({"type": "client_ready", "client": client})
-
-        start_address = int(config["start_address"])
-        end_address = int(config["end_address"])
-        total_addresses = end_address - start_address + 1
-        safe_emit({"type": "progress_init", "total": total_addresses})
-
-        for index, address in enumerate(range(start_address, end_address + 1), start=1):
-            if stop_event.is_set():
-                stopped = True
-                safe_emit({"type": "log", "message": "Scan stop requested. Finishing current request..."})
-                break
-
-            safe_emit({"type": "progress", "current": index, "total": total_addresses, "address": address})
-
-            t0 = monotonic()
-            try:
-                result = _probe(client, config, unit_id=address)
-                elapsed_ms = int((monotonic() - t0) * 1000)
-
-                if result is None:
-                    no_response += 1
-                    safe_emit(
-                        {
-                            "type": "result",
-                            "address": address,
-                            "status": "no_response",
-                            "response_time_ms": elapsed_ms,
-                            "details": "No response",
-                        }
-                    )
-                    continue
-
-                if isinstance(result, ModbusIOException):
-                    no_response += 1
-                    safe_emit(
-                        {
-                            "type": "result",
-                            "address": address,
-                            "status": "no_response",
-                            "response_time_ms": elapsed_ms,
-                            "details": str(result),
-                        }
-                    )
-                    continue
-
-                if hasattr(result, "isError") and result.isError():
-                    # Exception response still implies a device responded at this unit id.
-                    responded_exception += 1
-                    safe_emit(
-                        {
-                            "type": "result",
-                            "address": address,
-                            "status": "exception",
-                            "response_time_ms": elapsed_ms,
-                            "details": str(result),
-                        }
-                    )
-                    continue
-
-                responded += 1
-                registers = getattr(result, "registers", None)
-                safe_emit(
-                    {
-                        "type": "result",
-                        "address": address,
-                        "status": "responded",
-                        "response_time_ms": elapsed_ms,
-                        "details": registers if registers is not None else str(result),
-                    }
-                )
-            except ModbusException as exc:
-                elapsed_ms = int((monotonic() - t0) * 1000)
-                errors += 1
-                safe_emit(
-                    {
-                        "type": "result",
-                        "address": address,
-                        "status": "error",
-                        "response_time_ms": elapsed_ms,
-                        "details": str(exc),
-                    }
-                )
-            except Exception as exc:
-                elapsed_ms = int((monotonic() - t0) * 1000)
-                errors += 1
-                safe_emit(
-                    {
-                        "type": "result",
-                        "address": address,
-                        "status": "error",
-                        "response_time_ms": elapsed_ms,
-                        "details": f"{type(exc).__name__}: {exc}",
-                    }
-                )
-
-        safe_emit(
-            {
-                "type": "done",
-                "stopped": stopped,
-                "summary": {
-                    "responded": responded,
-                    "responded_exception": responded_exception,
-                    "no_response": no_response,
-                    "errors": errors,
-                },
-            }
-        )
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
+    _run(config, stop_event, emit, scanning=True)
 
 
 def read_modbus_registers(config: Dict[str, Any], stop_event, emit: Emit) -> None:
-    """
-    Worker-thread Modbus read for a single slave/unit id. This function must not touch Tkinter widgets.
-
-    Emits events to the caller via `emit({...})`.
-    """
-
-    def safe_emit(event: Event) -> None:
-        try:
-            emit(event)
-        except Exception:
-            return
-
-    port = config.get("port", "")
-    unit_id = int(config.get("unit_id", 0))
-    address = int(config.get("read_address", 0))
-    count = int(config.get("read_count", 0))
-    read_type = config.get("read_type", "holding_registers")
-
-    safe_emit({"type": "read_log", "message": f"Connecting to {port}..."})
-
-    client = ModbusClient(
-        method="rtu",
-        port=config["port"],
-        baudrate=config["baudrate"],
-        parity=config["parity"],
-        stopbits=config["stopbits"],
-        bytesize=config["bytesize"],
-        timeout=config["timeout"],
-    )
-
-    try:
-        if stop_event.is_set():
-            safe_emit({"type": "read_done", "stopped": True})
-            return
-
-        if not client.connect():
-            safe_emit({"type": "read_error", "message": f"Failed to connect to {port}"})
-            safe_emit({"type": "read_done", "stopped": True})
-            return
-
-        safe_emit({"type": "read_client_ready", "client": client})
-
-        safe_emit(
-            {
-                "type": "read_log",
-                "message": f"Reading {read_type} unit={unit_id} address={address} count={count}...",
-            }
-        )
-
-        t0 = monotonic()
-        try:
-            if stop_event.is_set():
-                safe_emit({"type": "read_done", "stopped": True})
-                return
-
-            if read_type == "input_registers":
-                result = client.read_input_registers(address, count, unit=unit_id)
-            elif read_type == "coils":
-                result = client.read_coils(address, count, unit=unit_id)
-            elif read_type == "discrete_inputs":
-                result = client.read_discrete_inputs(address, count, unit=unit_id)
-            else:
-                result = client.read_holding_registers(address, count, unit=unit_id)
-            elapsed_ms = int((monotonic() - t0) * 1000)
-
-            if result is None or isinstance(result, ModbusIOException):
-                safe_emit({"type": "read_error", "message": f"No response from slave {unit_id}."})
-                safe_emit({"type": "read_done", "stopped": False})
-                return
-
-            if hasattr(result, "isError") and result.isError():
-                safe_emit({"type": "read_error", "message": str(result)})
-                safe_emit({"type": "read_done", "stopped": False})
-                return
-
-            registers = getattr(result, "registers", None)
-            bits = getattr(result, "bits", None)
-            if isinstance(bits, list):
-                bits = bits[:count]
-            else:
-                bits = []
-            safe_emit(
-                {
-                    "type": "read_result",
-                    "unit_id": unit_id,
-                    "read_type": read_type,
-                    "address": address,
-                    "count": count,
-                    "response_time_ms": elapsed_ms,
-                    "registers": registers if registers is not None else [],
-                    "bits": bits,
-                }
-            )
-            safe_emit({"type": "read_done", "stopped": False})
-        except ModbusException as exc:
-            safe_emit({"type": "read_error", "message": str(exc)})
-            safe_emit({"type": "read_done", "stopped": False})
-        except Exception as exc:
-            safe_emit({"type": "read_error", "message": f"{type(exc).__name__}: {exc}"})
-            safe_emit({"type": "read_done", "stopped": False})
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
+    _run(config, stop_event, emit, scanning=False)
